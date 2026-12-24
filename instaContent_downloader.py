@@ -1,150 +1,237 @@
-import argparse
+"""Download public Instagram profile media using the legacy web endpoints.
+
+Instagram's web endpoints are undocumented and may change. This script reports
+those failures instead of assuming every response has the expected JSON shape.
+"""
+
 import os
-import requests
 import time
-import urllib.request
-from colorama import init, deinit
-from termcolor import cprint #Prints `text` in passed `color`
 import tkinter as tk
-from functools import partial
+from pathlib import Path
+from tkinter import messagebox
 
-def windowsInterface():
-	print("WINDOWS Interface::\nInsta UserID: %s\ndownload location %s" % (e1.get(), e2.get()))
+import requests
+from termcolor import cprint
 
-def image_downloader(edge, images_path):
-	display_url = edge['node']['display_url']
-	file_name = edge['node']['taken_at_timestamp']
-	download_path = f"{images_path}\\{file_name}.jpg"
-	if not os.path.exists(download_path):
-		cprint(f"Downloading {str(file_name)}.jpg...........", "yellow")
-		urllib.request.urlretrieve(display_url, download_path)
-		cprint(f"{file_name}.jpg downloaded.\n", "green")
-	else:
-		cprint(f"{file_name}.jpg has been downloaded already.\n", "green")
 
-def video_downloader(shortcode, videos_path):
-    """ Downloads videos """
-    videos = requests.get(f"https://www.instagram.com/p/{shortcode}/?__a=1")
-    video_url = videos.json()['graphql']['shortcode_media']['video_url']
-    file_name = videos.json()['graphql']['shortcode_media']['taken_at_timestamp']
-    download_path = f"{videos_path}\\{file_name}.mp4"
-    if not os.path.exists(download_path):
-        cprint(f"Downloading {file_name}.mp4...........", "yellow")
-        urllib.request.urlretrieve(video_url, download_path)
-        cprint(f"{file_name}.mp4 downloaded.\n", "green")
-    else:
-        cprint(f"{file_name}.mp4 has been downloaded already.\n", "green")
+PROFILE_URL = "https://www.instagram.com/{username}/?__a=1"
+POST_URL = "https://www.instagram.com/p/{shortcode}/?__a=1"
+TIMELINE_URL = "https://www.instagram.com/graphql/query/"
+REQUEST_TIMEOUT = (10, 60)
 
-def sidecar_downloader(shortcode, images_path, videos_path):
-    """ Downloads images and videos from posts containing more than one pictures or videos """
-    r = requests.get(f"https://www.instagram.com/p/{shortcode}/?__a=1")
-    num = 1
-    for edge in r.json()['graphql']['shortcode_media']['edge_sidecar_to_children']['edges']:
-        is_video = edge['node']['is_video']
-        if not is_video:
-            display_url = edge['node']['display_url']
-            file_name = r.json()['graphql']['shortcode_media']['taken_at_timestamp']
-            download_path = f"{images_path}\\{file_name}_{num}.jpg"
-            if not os.path.exists(download_path):
-                cprint(f"Downloading {file_name}_{num}.jpg...........", "yellow")
-                urllib.request.urlretrieve(display_url, download_path)
-                cprint(f"{file_name}_{num}.jpg downloaded.\n", "green")
-            else:
-                cprint(f"{file_name}_{num}.jpg has been downloaded already.\n", "green")
+
+class DownloadError(RuntimeError):
+    """A request or response from Instagram could not be handled."""
+
+
+def get_json(session, url, *, params=None):
+    """Fetch JSON and turn network/HTTP/format failures into readable errors."""
+    try:
+        response = session.get(url, params=params, timeout=REQUEST_TIMEOUT)
+        response.raise_for_status()
+        return response.json()
+    except requests.RequestException as exc:
+        raise DownloadError(f"Request failed for {response_url(url, params)}: {exc}") from exc
+    except ValueError as exc:
+        raise DownloadError(
+            f"Instagram returned a non-JSON response for {response_url(url, params)}. "
+            "The profile may be private, login may be required, or Instagram may "
+            "have changed its web endpoints."
+        ) from exc
+
+
+def response_url(url, params):
+    return requests.Request("GET", url, params=params).prepare().url
+
+
+def download_file(session, url, destination):
+    """Stream a media file to disk and avoid leaving a partial final file."""
+    destination = Path(destination)
+    temporary = destination.with_name(destination.name + ".part")
+    try:
+        with session.get(url, stream=True, timeout=REQUEST_TIMEOUT) as response:
+            response.raise_for_status()
+            with temporary.open("wb") as output:
+                for chunk in response.iter_content(chunk_size=1024 * 64):
+                    if chunk:
+                        output.write(chunk)
+        temporary.replace(destination)
+    except (requests.RequestException, OSError) as exc:
+        temporary.unlink(missing_ok=True)
+        raise DownloadError(f"Could not save {destination.name}: {exc}") from exc
+
+
+def save_media(session, url, directory, filename):
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    destination = directory / filename
+    if destination.exists():
+        cprint(f"{filename} already exists; skipping.", "green")
+        return
+
+    cprint(f"Downloading {filename}...", "yellow")
+    download_file(session, url, destination)
+    cprint(f"{filename} downloaded.\n", "green")
+
+
+def image_downloader(edge, images_path, session=None):
+    session = session or requests.Session()
+    node = edge["node"]
+    save_media(
+        session,
+        node["display_url"],
+        images_path,
+        f"{node['taken_at_timestamp']}.jpg",
+    )
+
+
+def video_downloader(shortcode, videos_path, session=None):
+    """Download one video post."""
+    session = session or requests.Session()
+    data = get_json(session, POST_URL.format(shortcode=shortcode))
+    try:
+        media = data["graphql"]["shortcode_media"]
+        video_url = media["video_url"]
+        timestamp = media["taken_at_timestamp"]
+    except (KeyError, TypeError) as exc:
+        raise DownloadError(f"Instagram did not return video data for post {shortcode}.") from exc
+    save_media(session, video_url, videos_path, f"{timestamp}.mp4")
+
+
+def sidecar_downloader(shortcode, images_path, videos_path, session=None):
+    """Download images and videos from a carousel post."""
+    session = session or requests.Session()
+    data = get_json(session, POST_URL.format(shortcode=shortcode))
+    try:
+        media = data["graphql"]["shortcode_media"]
+        timestamp = media["taken_at_timestamp"]
+        children = media["edge_sidecar_to_children"]["edges"]
+    except (KeyError, TypeError) as exc:
+        raise DownloadError(f"Instagram did not return carousel data for post {shortcode}.") from exc
+
+    for number, edge in enumerate(children, start=1):
+        node = edge.get("node", {})
+        if node.get("is_video"):
+            save_media(
+                session,
+                node["video_url"],
+                videos_path,
+                f"{timestamp}_{number}.mp4",
+            )
         else:
-            video_url = edge['node']['video_url']
-            file_name = r.json()['graphql']['shortcode_media']['taken_at_timestamp']
-            download_path = f"{videos_path}\\{file_name}_{num}.mp4"
-            if not os.path.exists(download_path):
-                cprint(f"Downloading {file_name}_{num}.mp4...........", "yellow")
-                urllib.request.urlretrieve(video_url, download_path)
-                cprint(f"{file_name}_{num}.mp4 downloaded.\n", "green")
-            else:
-                cprint(f"{file_name}_{num}.mp4 has been downloaded already.\n", "green")
-        num += 1
+            save_media(
+                session,
+                node["display_url"],
+                images_path,
+                f"{timestamp}_{number}.jpg",
+            )
+
 
 def mainFun(interfaceUserName, interfacePath):
-    account_json_info = "https://www.instagram.com/"+interfaceUserName+"/?__a=1"
-    path=""
-    path += "\\"+interfaceUserName+""
-    master.quit()
-    print("Insta UserID: %s\ndownload location %s" % (interfaceUserName, interfacePath))
-    r=requests.get(account_json_info)
-    user_id = r.json()['graphql']['user']['id']
-    end_cursor = ''
-    next_page = True
-    images_path = f"{path}\\Images"
-    videos_path = f"{path}\\Videos"
-    if not os.path.exists(path):
-        os.makedirs(path)
-        if not os.path.exists(images_path):
-            os.makedirs(images_path)
-        if not os.path.exists(videos_path):
-            os.makedirs(videos_path)
-        cprint("User Folder Created!\n", "magenta")
-    else:
-        cprint("User Folder Has Been Created Already!\n", "magenta")
+    """Download a profile timeline beneath the selected destination."""
+    username = interfaceUserName.strip().lstrip("@").strip("/")
+    if not username or "/" in username:
+        raise DownloadError("Enter a valid Instagram username, without a URL.")
+    if not interfacePath:
+        raise DownloadError("Choose a download location.")
 
-    while next_page:
-        r = requests.get('https://www.instagram.com/graphql/query/',
+    profile_path = Path(interfacePath).expanduser().resolve() / username
+    images_path = profile_path / "Images"
+    videos_path = profile_path / "Videos"
+    images_path.mkdir(parents=True, exist_ok=True)
+    videos_path.mkdir(parents=True, exist_ok=True)
+
+    cprint(f"Instagram user: {username}\nDownload folder: {profile_path}", "cyan")
+    with requests.Session() as session:
+        profile = get_json(session, PROFILE_URL.format(username=username))
+        try:
+            user_id = profile["graphql"]["user"]["id"]
+        except (KeyError, TypeError) as exc:
+            raise DownloadError(
+                f"Instagram did not return profile data for @{username}. "
+                "The account may be private or the endpoint may have changed."
+            ) from exc
+
+        cursor = ""
+        while True:
+            data = get_json(
+                session,
+                TIMELINE_URL,
                 params={
-                    'query_id': '17880160963012870',
-                    'id': user_id,
-                    'first': 12,
-                    'after': end_cursor
-                }
+                    "query_id": "17880160963012870",
+                    "id": user_id,
+                    "first": 12,
+                    "after": cursor,
+                },
             )
-        graphql = r.json()['data']
-        for edge in graphql['user']['edge_owner_to_timeline_media']['edges']:
-            __typename = edge['node']['__typename']
-            if __typename == 'GraphImage':
-                image_downloader(edge, images_path)
-            elif __typename == 'GraphVideo':
-                shortcode = edge['node']['shortcode']
-                video_downloader(shortcode, videos_path)
-            elif __typename == 'GraphSidecar':
-                shortcode = edge['node']['shortcode']
-                sidecar_downloader(shortcode, images_path, videos_path)
+            try:
+                timeline = data["data"]["user"]["edge_owner_to_timeline_media"]
+                edges = timeline["edges"]
+                page_info = timeline["page_info"]
+            except (KeyError, TypeError) as exc:
+                raise DownloadError(
+                    "Instagram returned an unexpected timeline response. "
+                    "Its web endpoint may have changed or access may be restricted."
+                ) from exc
 
-        end_cursor = graphql['user']['edge_owner_to_timeline_media']['page_info']['end_cursor']
-        next_page = graphql['user']['edge_owner_to_timeline_media']['page_info']['has_next_page']
-        time.sleep(10)
-    deinit()
+            for edge in edges:
+                node = edge.get("node", {})
+                media_type = node.get("__typename")
+                try:
+                    if media_type == "GraphImage":
+                        image_downloader(edge, images_path, session)
+                    elif media_type == "GraphVideo":
+                        video_downloader(node["shortcode"], videos_path, session)
+                    elif media_type == "GraphSidecar":
+                        sidecar_downloader(node["shortcode"], images_path, videos_path, session)
+                except (KeyError, TypeError) as exc:
+                    raise DownloadError("Instagram returned incomplete media information.") from exc
 
-def call_result(t1, t2):
-    interfaceUserName = (t1.get())
-    print(interfaceUserName)
-    interfacePath = (t2.get())
-    master.quit()
-    if interfacePath=='':
-        interfacePath=os.getcwd()
-    print("MAC Interface::\nInsta UserID: %s\nDownload location: %s" % (interfaceUserName, interfacePath))
-    if interfaceUserName=='':
-        cprint("~~~~~~~~~~~~~~~~~~~~RUN AGAIN AND PLEASE ENTER USERNAME~~~~~~~~~~~~~~~~~~","red")
-        quit()
-    
-    master.quit()
-    mainFun(interfaceUserName,interfacePath)
+            if not page_info.get("has_next_page"):
+                break
+            cursor = page_info.get("end_cursor")
+            if not cursor:
+                raise DownloadError("Instagram indicated another page but supplied no cursor.")
+            time.sleep(10)
 
-if __name__ == '__main__':
-    print('\n\n')
-    #init(autoreset=True)
-    cprint('Instagram Media Downloader'.center(os.get_terminal_size().columns, '-'), "cyan")
-    #deinit()
-    master = tk.Tk()
-    #if(os.name=='posix'):	
-    text1 = tk.StringVar()
-    text2 = tk.StringVar()
-    tk.Label(master,text="Instagram UserName ").grid(row=0)
-    tk.Label(master,text="Download Location ").grid(row=1)
-    e1 = tk.Entry(master,textvariable=text1).grid(row=0, column=1)
-    e2 = tk.Entry(master,textvariable=text2).grid(row=1, column=1)
-    call_result = partial(call_result, text1, text2)  
-    tk.Button(master,text='Quit',command=master.quit).grid(row=3,column=0,sticky=tk.W,pady=4)
-    tk.Button(master,text='downloaded', command=call_result).grid(row=3,column=1,sticky=tk.W,pady=4)
-    tk.mainloop()
-    #elif(os.name=='nt'):
-        #windowsInterface()
+    cprint(f"Finished. Files are in {profile_path}", "green")
 
 
+def start_download(username_var, path_var, root):
+    username = username_var.get().strip()
+    location = path_var.get().strip() or os.getcwd()
+    if not username:
+        messagebox.showerror("Missing username", "Enter an Instagram username.", parent=root)
+        return
 
+    root.withdraw()
+    try:
+        mainFun(username, location)
+    except DownloadError as exc:
+        cprint(str(exc), "red")
+        messagebox.showerror("Download failed", str(exc), parent=root)
+    except OSError as exc:
+        messagebox.showerror("Download failed", str(exc), parent=root)
+    finally:
+        root.destroy()
+
+
+def main():
+    root = tk.Tk()
+    root.title("Instagram Media Downloader")
+    username_var = tk.StringVar()
+    path_var = tk.StringVar(value=os.getcwd())
+
+    tk.Label(root, text="Instagram username").grid(row=0, column=0, padx=8, pady=6, sticky="w")
+    tk.Entry(root, textvariable=username_var, width=42).grid(row=0, column=1, padx=8, pady=6)
+    tk.Label(root, text="Download location").grid(row=1, column=0, padx=8, pady=6, sticky="w")
+    tk.Entry(root, textvariable=path_var, width=42).grid(row=1, column=1, padx=8, pady=6)
+    tk.Button(root, text="Download", command=lambda: start_download(username_var, path_var, root)).grid(
+        row=2, column=1, padx=8, pady=10, sticky="e"
+    )
+    tk.Button(root, text="Quit", command=root.destroy).grid(row=2, column=0, padx=8, pady=10, sticky="w")
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
