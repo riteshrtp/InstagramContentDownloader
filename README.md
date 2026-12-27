@@ -1,18 +1,25 @@
-# Instagram Content Downloader
+# Insta Archive
 
-A small Tkinter desktop app that downloads images, videos, and carousel items from an Instagram profile timeline into `<download location>/<username>/Images` and `Videos` folders. Existing filenames are skipped so a run can be repeated.
+Turn **your own** Instagram photos and videos into a dated, browsable archive on your computer. It began as a college project that downloaded profile media.
 
-## Run
+The old version relied on undocumented web endpoints and scraped profiles. Instagram's terms do not allow that, so this version uses only your data export or the official API.
 
-Install Python 3 and the Python packages:
+## Features
+
+- Reads the data export ZIP, or the official API
+- Sorts into `Images/` and `Videos/`, named by date
+- Offline `index.html` gallery and `index.json` with captions
+- Safe to re-run; private messages are skipped
+- Command line and desktop window, no third party packages
+
+## Use
 
 ```sh
-python -m pip install -r requirements.txt
-python instaContent_downloader.py
+python -m pip install .
+insta-archive export instagram-export.zip -o archive
+insta-archive gui
 ```
 
-Enter a username (with or without `@`) and a destination folder. If the destination is blank, the current working directory is used.
+See [docs/USAGE.md](docs/USAGE.md) for how to get the export or an API token.
 
-## Limitations
-
-The downloader uses undocumented Instagram web endpoints. Instagram can change or block these endpoints, and private or login-restricted profiles may not be available. The app reports request and response errors, but it cannot guarantee access will work. Use it only for content you are allowed to download.
+Tests: `python -m pip install -e . && python -m unittest discover -s tests`
